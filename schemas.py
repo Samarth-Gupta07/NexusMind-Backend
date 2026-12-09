@@ -9,8 +9,11 @@ class MRZValidationResult(BaseModel):
 
 class ExtractedDocumentData(BaseModel):
     full_name: Optional[str] = None
-    document_type: str
-    mrz_validation: MRZValidationResult
+    document_type: Optional[str] = None
+    mrz_validation: Optional[MRZValidationResult] = None
+    date_of_birth: Optional[str] = None
+    expiry_date: Optional[str] = None
+    nationality: Optional[str] = None
 
 # Defines the Pixel Trap and Biometric results
 class AnomalyDetectionResult(BaseModel):

@@ -131,6 +131,9 @@ async def verify_document(
             extracted_data=ExtractedDocumentData(
                 full_name=full_name or None,
                 document_type=doc_type,
+                date_of_birth=(mrz_result.date_of_birth or None) if mrz_result else None,
+                expiry_date=(mrz_result.expiry_date or None) if mrz_result else None,
+                nationality=(mrz_result.nationality or None) if mrz_result else None,
                 mrz_validation=MRZValidationResult(
                     document_number=doc_number,
                     is_valid_checksum=is_mrz_valid,
