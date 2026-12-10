@@ -12,6 +12,8 @@ from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from mrz_validator import validate_mrz
 from ocr_engine import run_ocr
+from dotenv import load_dotenv
+from groq import Groq
 from schemas import (
     AnomalyDetectionResult,
     BiometricResult,
@@ -20,7 +22,9 @@ from schemas import (
     VerificationResponse,
 )
 from vision_forencis import analyze_document
-
+    
+load_dotenv()   
+_groq_client = None
 app = FastAPI(title="NexusMind Gateway", version="1.0.0")
 
 app.add_middleware(
@@ -249,6 +253,75 @@ def extract_fallback_fields(ocr_data: dict) -> tuple[str | None, str | None]:
 
     return name_value, dob_value
 
+def _get_groq_client():
+    global _groq_client
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return None
+    if _groq_client is None:
+        _groq_client = Groq(api_key=api_key)
+    return _groq_client
+
+
+def _fallback_evidence_chain(is_mrz_valid: bool, forensics_data: dict) -> str:
+    parts = [
+        (
+            "MRZ validation passed: all available ICAO checksum checks matched."
+            if is_mrz_valid
+            else "MRZ validation failed: "
+            + ("; ".join(forensics_data.get("mrz_errors", [])) or "checksum mismatch.")
+        ),
+        (
+            "Pixel-forensics check flagged high-risk visual anomalies."
+            if forensics_data.get("risk_level") == "HIGH"
+            else f"Pixel-forensics check returned {str(forensics_data.get('risk_level', 'LOW')).lower()} risk."
+        ),
+    ]
+    reasons = forensics_data.get("reasons", [])
+    if reasons:
+        parts.append("Forensic findings: " + "; ".join(reasons) + ".")
+    return " ".join(parts)
+
+
+def generate_evidence_chain(is_mrz_valid: bool, forensics_data: dict) -> str:
+    """Generate a concise XAI explanation via Groq with a deterministic fallback."""
+    fallback = _fallback_evidence_chain(is_mrz_valid, forensics_data)
+    client = _get_groq_client()
+    if client is None:
+        return fallback
+
+    reasons_text = ", ".join(forensics_data.get("reasons", [])) or "None"
+    errors_text = ", ".join(forensics_data.get("mrz_errors", [])) or "None"
+    risk_level = forensics_data.get("risk_level", "LOW")
+    ela_score = forensics_data.get("ela_score", "N/A")
+
+    prompt = (
+        "You are an Explainable AI assistant for a document verification system. "
+        "Write 2 concise, factual sentences explaining why this document passed or was flagged "
+        "for a screening officer.\n"
+        f"- MRZ Checksum Valid: {is_mrz_valid}\n"
+        f"- MRZ Errors: {errors_text}\n"
+        f"- Forensics Risk Level: {risk_level}\n"
+        f"- ELA Score: {ela_score}\n"
+        f"- Forensic Reasons: {reasons_text}"
+    )
+
+    try:
+        completion = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {"role": "system", "content": "Be concise, factual, and clear."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.2,
+            max_tokens=150,
+            timeout=8.0,
+        )
+        content = (completion.choices[0].message.content or "").strip()
+        return content if content else fallback
+    except Exception:
+        return fallback 
+
 @app.get("/api/v1/history")
 def get_history():
     conn = sqlite3.connect(DB_PATH)
@@ -266,14 +339,16 @@ async def verify_document(
     live_frame: UploadFile = File(None),
 ):
     session_id = f"nx_{uuid.uuid4().hex[:8]}"
-    temp_doc_path = f"temp_doc_{session_id}_{document_image.filename}"
+    safe_doc_name = os.path.basename(document_image.filename or "doc.jpg")
+    temp_doc_path = f"temp_doc_{session_id}_{safe_doc_name}"
     temp_live_path = None
 
     with open(temp_doc_path, "wb") as buffer:
         shutil.copyfileobj(document_image.file, buffer)
 
     if live_frame is not None:
-        temp_live_path = f"temp_live_{session_id}_{live_frame.filename or 'frame.jpg'}"
+        safe_live_name = os.path.basename(live_frame.filename or "frame.jpg")
+        temp_live_path = f"temp_live_{session_id}_{safe_live_name}"
         with open(temp_live_path, "wb") as buffer:
             shutil.copyfileobj(live_frame.file, buffer)
 
@@ -329,20 +404,26 @@ async def verify_document(
 
         risk_score = max(0.0, min(100.0, round(risk_score, 2)))
 
+        ai_evidence = generate_evidence_chain(
+            is_mrz_valid,
+            {
+                "mrz_errors": getattr(mrz_result, "errors", []) if mrz_result else [],
+                "risk_level": forensics_data.get("risk_level", "LOW"),
+                "ela_score": forensics_data.get("ela_score", 0.0),
+                "reasons": forensics_data.get("reasons", []),
+            },
+        )
+
         evidence_chain = (
             f"[Decision: {status} | Risk: {risk_score}/100] "
             f"1) MRZ/OCR: {mrz_note} "
             f"2) Pixel Forensics: Risk={forensics_data.get('risk_level', 'LOW')} "
             f"(score={forensic_score}, signals: {forensic_reasons}). "
-            f"3) Biometrics: {bio_note}"
+            f"3) Biometrics: {bio_note} "
+            f"4) Explanation: {ai_evidence}"
         )
 
         doc_number = mrz_result.passport_number if mrz_result else "N/A"
-        full_name = (
-            f"{mrz_result.given_names} {mrz_result.surname}".strip()
-            if mrz_result
-            else None
-        )
         doc_type = (
             (mrz_result.document_type or "Passport")
             if mrz_result
@@ -422,4 +503,7 @@ async def verify_document(
     finally:
         for path in (temp_doc_path, temp_live_path):
             if path and os.path.exists(path):
-                os.remove(path)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
