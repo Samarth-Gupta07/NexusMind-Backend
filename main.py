@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime
 import cv2
 import numpy as np
+import re
 from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from mrz_validator import validate_mrz
@@ -155,6 +156,98 @@ def compare_faces_basic(doc_path: str, live_path: str) -> tuple[bool, float, str
     except Exception as exc:
         return False, 0.0, f"Biometric check error: {exc}"
 
+def deskew_image(image_path: str) -> str:
+    img = cv2.imread(image_path)
+    if img is None:
+        return image_path
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.bitwise_not(gray)
+    coords = np.column_stack(np.where(gray > 0))
+    if coords.size == 0:
+        return image_path
+
+    angle = cv2.minAreaRect(coords)[-1]
+    if angle < -45:
+        angle = -(90 + angle)
+    else:
+        angle = -angle
+
+    # Only rotate if noticeably tilted (between 1 and 35 degrees)
+    if 1.0 < abs(angle) < 35.0:
+        (h, w) = img.shape[:2]
+        center = (w // 2, h // 2)
+        matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rotated = cv2.warpAffine(
+            img,
+            matrix,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        cv2.imwrite(image_path, rotated)
+
+    return image_path
+
+
+def extract_fallback_fields(ocr_data: dict) -> tuple[str | None, str | None]:
+    raw_lines = [
+        w.get("text", "").strip()
+        for w in ocr_data.get("words", [])
+        if w.get("text", "").strip()
+    ]
+
+    dob_value = None
+    name_value = None
+
+    date_pattern = re.compile(r"\b(\d{2}[/-]\d{2}[/-]\d{4}|\d{4})\b")
+    skip_keywords = {
+        "GOVERNMENT",
+        "INDIA",
+        "INCOME",
+        "TAX",
+        "DEPARTMENT",
+        "PERMANENT",
+        "ACCOUNT",
+        "NUMBER",
+        "CARD",
+        "MALE",
+        "FEMALE",
+        "DOB",
+        "YOB",
+        "YEAR OF BIRTH",
+        "DATE OF BIRTH",
+        "ADDRESS",
+    }
+
+    for i, line in enumerate(raw_lines):
+        upper = line.upper()
+
+        # Look for DOB / YOB date
+        if not dob_value and ("DOB" in upper or "YOB" in upper or "BIRTH" in upper):
+            match = date_pattern.search(line)
+            if match:
+                dob_value = match.group(1)
+            elif i + 1 < len(raw_lines):
+                next_match = date_pattern.search(raw_lines[i + 1])
+                if next_match:
+                    dob_value = next_match.group(1)
+
+        if not dob_value:
+            match = date_pattern.search(line)
+            if match and ("/" in match.group(1) or "-" in match.group(1)):
+                dob_value = match.group(1)
+
+        # Heuristic for a clean person's name line (letters/spaces, not a header/keyword)
+        if (
+            not name_value
+            and len(line) >= 3
+            and re.fullmatch(r"[A-Za-z][A-Za-z\s.]{1,50}", line)
+            and not any(kw in upper for kw in skip_keywords)
+        ):
+            name_value = line.title()
+
+    return name_value, dob_value
 
 @app.get("/api/v1/history")
 def get_history():
@@ -185,6 +278,7 @@ async def verify_document(
             shutil.copyfileobj(live_frame.file, buffer)
 
     try:
+        deskew_image(temp_doc_path)
         ocr_data = run_ocr(temp_doc_path)
         forensics_data = analyze_document(temp_doc_path, save_ela=False)
         heatmap_b64 = generate_ela_heatmap_base64(temp_doc_path)
@@ -285,6 +379,18 @@ async def verify_document(
         conn.commit()
         conn.close()
 
+        fallback_name, fallback_dob = extract_fallback_fields(ocr_data)
+        full_name = (
+            f"{mrz_result.given_names} {mrz_result.surname}".strip()
+            if mrz_result
+            else fallback_name
+        )
+        extracted_dob = (
+            (mrz_result.date_of_birth or None)
+            if mrz_result
+            else fallback_dob
+        )
+
         return VerificationResponse(
             session_id=session_id,
             risk_score=risk_score,
@@ -292,7 +398,7 @@ async def verify_document(
             extracted_data=ExtractedDocumentData(
                 full_name=full_name or None,
                 document_type=doc_type,
-                date_of_birth=(mrz_result.date_of_birth or None) if mrz_result else None,
+                date_of_birth=extracted_dob,
                 expiry_date=(mrz_result.expiry_date or None) if mrz_result else None,
                 nationality=(mrz_result.nationality or None) if mrz_result else None,
                 mrz_validation=MRZValidationResult(
