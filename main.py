@@ -1,67 +1,194 @@
+import base64
 import hashlib
-import json
 import os
 import shutil
-from fastapi import FastAPI, UploadFile, File
+import sqlite3
+import uuid
+from datetime import datetime
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from mrz_validator import validate_mrz
+from ocr_engine import run_ocr
 from schemas import (
-    VerificationResponse,
-    ExtractedDocumentData,
-    MRZValidationResult,
     AnomalyDetectionResult,
     BiometricResult,
+    ExtractedDocumentData,
+    MRZValidationResult,
+    VerificationResponse,
 )
-from mrz_validator import validate_mrz
-from ocr_engine import run_ocr  # Adjust filename if named differently
 from vision_forencis import analyze_document
-from llm_evidence import generate_evidence_chain
 
 app = FastAPI(title="NexusMind Gateway", version="1.0.0")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["ngrok-skip-browser-warning"]
+    allow_headers=["*"],
 )
 
+DB_PATH = "nexusmind.db"
 
-def generate_evidence_chain(is_mrz_valid: bool, forensics_data: dict) -> str:
-    """Create a concise, auditable explanation of the verification decision."""
-    evidence = [
-        (
-            "MRZ validation passed: all available ICAO checksum checks matched."
-            if is_mrz_valid
-            else "MRZ validation failed: " + "; ".join(forensics_data.get("mrz_errors", []))
-        ),
-        (
-            "Pixel-forensics check flagged high-risk visual anomalies."
-            if forensics_data["risk_level"] == "HIGH"
-            else f"Pixel-forensics check returned {forensics_data['risk_level'].lower()} risk."
-        ),
-    ]
 
-    reasons = forensics_data.get("reasons", [])
-    if reasons:
-        evidence.append("Forensic findings: " + "; ".join(reasons) + ".")
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS verifications (
+            session_id TEXT PRIMARY KEY,
+            created_at TEXT,
+            document_name TEXT,
+            document_type TEXT,
+            status TEXT,
+            risk_score REAL,
+            audit_hash TEXT,
+            evidence_chain TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
 
-    return " ".join(evidence)
+
+init_db()
+
+
+def generate_ela_heatmap_base64(image_path: str) -> str:
+    """
+    Generates a targeted forensic heatmap highlighting ONLY high-variance 
+    pixel anomalies and tampered regions (e.g., photo seams, altered digits),
+    leaving untouched areas dark/subdued.
+    """
+    try:
+        orig = cv2.imread(image_path)
+        if orig is None:
+            return ""
+        
+        # 1. Compute standard Error Level Analysis (ELA) diff
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+        _, encimg = cv2.imencode(".jpg", orig, encode_param)
+        recompressed = cv2.imdecode(encimg, 1)
+        diff = cv2.absdiff(orig, recompressed)
+        
+        # 2. Convert to grayscale to evaluate anomaly intensity
+        diff_gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+        
+        # 3. Suppress uniform background compression noise (noise thresholding)
+        # Normal, unedited areas will have low diff values (0-15)
+        # Heavily edited / spliced boundaries will have much higher diff values
+        _, thresh = cv2.threshold(diff_gray, 18, 255, cv2.THRESH_TOZERO)
+        
+        # 4. Enhance localized anomaly contrast using morphological opening/closing
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        enhanced_diff = cv2.dilate(thresh, kernel, iterations=2)
+        enhanced_diff = cv2.convertScaleAbs(enhanced_diff, alpha=15)
+        
+        # 5. Generate heatmap only where anomalies crossed the threshold
+        heatmap = cv2.applyColorMap(enhanced_diff, cv2.COLORMAP_JET)
+        
+        # 6. Create mask: keep unmodified areas dark indigo, only highlight anomaly hotspots
+        mask = cv2.threshold(enhanced_diff, 30, 255, cv2.THRESH_BINARY)[1]
+        mask_3ch = cv2.merge([mask, mask, mask])
+        
+        # Subdued base background (dark indigo/navy) + glowing hotspots where mask is high
+        dark_base = (orig * 0.15).astype(np.uint8)
+        anomaly_overlay = cv2.bitwise_and(heatmap, mask_3ch)
+        final_heatmap = cv2.addWeighted(dark_base, 0.6, anomaly_overlay, 1.4, 0)
+        
+        _, png_buf = cv2.imencode(".png", final_heatmap)
+        b64 = base64.b64encode(png_buf.tobytes()).decode("utf-8")
+        return f"data:image/png;base64,{b64}"
+    except Exception:
+        return ""
+
+
+def compare_faces_basic(doc_path: str, live_path: str) -> tuple[bool, float, str]:
+    """
+    Lightweight face check using OpenCV Haar cascade + histogram correlation.
+    Replace or wrap with DeepFace if installed and fast on your machine.
+    """
+    try:
+        face_cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        )
+        doc_img = cv2.imread(doc_path)
+        live_img = cv2.imread(live_path)
+        if doc_img is None or live_img is None:
+            return False, 0.0, "Could not decode face images."
+
+        doc_gray = cv2.cvtColor(doc_img, cv2.COLOR_BGR2GRAY)
+        live_gray = cv2.cvtColor(live_img, cv2.COLOR_BGR2GRAY)
+
+        doc_faces = face_cascade.detectMultiScale(doc_gray, 1.1, 4)
+        live_faces = face_cascade.detectMultiScale(live_gray, 1.1, 4)
+
+        if len(live_faces) == 0:
+            return False, 0.25, "No face detected in live_frame."
+
+        # Take largest face in live_frame and compare against document (or doc face crop)
+        lx, ly, lw, lh = max(live_faces, key=lambda f: f[2] * f[3])
+        live_crop = cv2.resize(live_gray[ly : ly + lh, lx : lx + lw], (128, 128))
+
+        if len(doc_faces) > 0:
+            dx, dy, dw, dh = max(doc_faces, key=lambda f: f[2] * f[3])
+            target_crop = cv2.resize(doc_gray[dy : dy + dh, dx : dx + dw], (128, 128))
+        else:
+            target_crop = cv2.resize(doc_gray, (128, 128))
+
+        hist_a = cv2.calcHist([live_crop], [0], None, [64], [0, 256])
+        hist_b = cv2.calcHist([target_crop], [0], None, [64], [0, 256])
+        cv2.normalize(hist_a, hist_a)
+        cv2.normalize(hist_b, hist_b)
+
+        corr = float(cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_CORREL))
+        score = round(max(0.0, min(1.0, (corr + 1.0) / 2.0)), 2)
+        matched = score >= 0.55
+        note = (
+            f"Face detected in live frame; similarity score={score:.2f}."
+            if matched
+            else f"Face similarity low (score={score:.2f}); manual review advised."
+        )
+        return matched, score, note
+    except Exception as exc:
+        return False, 0.0, f"Biometric check error: {exc}"
+
+
+@app.get("/api/v1/history")
+def get_history():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT * FROM verifications ORDER BY created_at DESC LIMIT 50"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 @app.post("/api/v1/verify", response_model=VerificationResponse)
 async def verify_document(
-    document_image: UploadFile = File(..., description="High-res scan of the ID"),
-    live_frame: UploadFile = File(None, description="Live webcam frame"),
+    document_image: UploadFile = File(...),
+    live_frame: UploadFile = File(None),
 ):
-    temp_file_path = f"temp_{document_image.filename}"
-    with open(temp_file_path, "wb") as buffer:
+    session_id = f"nx_{uuid.uuid4().hex[:8]}"
+    temp_doc_path = f"temp_doc_{session_id}_{document_image.filename}"
+    temp_live_path = None
+
+    with open(temp_doc_path, "wb") as buffer:
         shutil.copyfileobj(document_image.file, buffer)
 
-    try:
-        ocr_data = run_ocr(temp_file_path)
-        forensics_data = analyze_document(temp_file_path, save_ela=False)
+    if live_frame is not None:
+        temp_live_path = f"temp_live_{session_id}_{live_frame.filename or 'frame.jpg'}"
+        with open(temp_live_path, "wb") as buffer:
+            shutil.copyfileobj(live_frame.file, buffer)
 
-        # Clean lines and look for two 44-character TD3 MRZ lines
+    try:
+        ocr_data = run_ocr(temp_doc_path)
+        forensics_data = analyze_document(temp_doc_path, save_ela=False)
+        heatmap_b64 = generate_ela_heatmap_base64(temp_doc_path)
+
         detected_lines = [
             w["text"].strip().upper().replace(" ", "")
             for w in ocr_data.get("words", [])
@@ -79,29 +206,41 @@ async def verify_document(
         forensic_score = float(forensics_data.get("suspicion_score", 0.0))
         is_pixel_tampered = forensics_data.get("risk_level") == "HIGH"
         reasons_list = forensics_data.get("reasons", [])
-        forensic_reasons = ", ".join(reasons_list) if reasons_list else "None"
+        forensic_reasons = ", ".join(reasons_list) if reasons_list else "No major pixel anomalies"
 
-        # Distinguish:
-        # 1. MRZ present + checksum failed -> strong Math Trap penalty (95.0)
-        # 2. MRZ missing (e.g. non-MRZ doc / unparsed lines) -> score from forensics
-        # 3. MRZ present + checksum valid -> score from forensics (unless pixel tampered)
+        if live_frame is not None and temp_live_path:
+            is_live_match, bio_conf, bio_note = compare_faces_basic(
+                temp_doc_path, temp_live_path
+            )
+        else:
+            is_live_match = False
+            bio_conf = 0.0
+            bio_note = "No live_frame submitted; biometric check skipped."
+
         if mrz_present and not is_mrz_valid:
             risk_score = max(95.0, forensic_score)
             status = "FLAGGED"
-            mrz_summary = f"MRZ checksum failed: {', '.join(mrz_result.errors)}"
+            mrz_note = f"MRZ checksum mismatch ({', '.join(mrz_result.errors)})."
         elif not mrz_present:
             risk_score = forensic_score
             status = "FLAGGED" if is_pixel_tampered else "PASSED"
-            mrz_summary = "No two 44-character MRZ lines detected; scored via forensics."
+            mrz_note = "No 44-char MRZ lines detected; relied on visual/forensic checks."
         else:
-            risk_score = forensic_score if not is_pixel_tampered else max(95.0, forensic_score)
-            status = "FLAGGED" if is_pixel_tampered else "PASSED"
-            mrz_summary = "All ICAO MRZ checksums valid."
+            base_score = forensic_score if not is_pixel_tampered else max(95.0, forensic_score)
+            if live_frame is not None and not is_live_match:
+                base_score = max(base_score, 65.0)
+            risk_score = base_score
+            status = "FLAGGED" if (is_pixel_tampered or risk_score >= 60.0) else "PASSED"
+            mrz_note = "All ICAO MRZ checksums passed."
 
         risk_score = max(0.0, min(100.0, round(risk_score, 2)))
-        evidence = (
-            f"{mrz_summary} Forensics risk={forensics_data.get('risk_level', 'UNKNOWN')} "
-            f"(score={forensic_score}); reasons: {forensic_reasons}."
+
+        evidence_chain = (
+            f"[Decision: {status} | Risk: {risk_score}/100] "
+            f"1) MRZ/OCR: {mrz_note} "
+            f"2) Pixel Forensics: Risk={forensics_data.get('risk_level', 'LOW')} "
+            f"(score={forensic_score}, signals: {forensic_reasons}). "
+            f"3) Biometrics: {bio_note}"
         )
 
         doc_number = mrz_result.passport_number if mrz_result else "N/A"
@@ -121,11 +260,33 @@ async def verify_document(
             else ("N/A" if not mrz_present else "0")
         )
 
-        payload_string = f"{doc_number}:{risk_score}:{status}:{evidence}"
+        payload_string = f"{session_id}:{doc_number}:{risk_score}:{status}:{evidence_chain}"
         audit_hash = hashlib.sha256(payload_string.encode()).hexdigest()
 
+        created_at = datetime.utcnow().strftime("%d %b %Y %H:%M UTC")
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO verifications
+            (session_id, created_at, document_name, document_type, status, risk_score, audit_hash, evidence_chain)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                created_at,
+                document_image.filename,
+                doc_type,
+                status,
+                risk_score,
+                audit_hash,
+                evidence_chain,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
         return VerificationResponse(
-            session_id="nx_live_01",
+            session_id=session_id,
             risk_score=risk_score,
             status=status,
             extracted_data=ExtractedDocumentData(
@@ -143,93 +304,16 @@ async def verify_document(
             forensics=AnomalyDetectionResult(
                 pixel_tamper_detected=is_pixel_tampered,
                 ela_anomaly_score=float(forensics_data.get("ela_score", 0.0)),
-                gradcam_heatmap_base64="Pending Grad-CAM Integration",
+                gradcam_heatmap_base64=heatmap_b64 or "Unavailable",
             ),
             biometrics=BiometricResult(
-                is_live_match=live_frame is not None,
-                confidence_score=0.98 if live_frame is not None else 0.0,
+                is_live_match=is_live_match,
+                confidence_score=bio_conf,
             ),
-            evidence_chain=evidence,
+            evidence_chain=evidence_chain,
             audit_hash=audit_hash,
         )
     finally:
-        if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
-# @app.post("/api/v1/verify", response_model=VerificationResponse)
-# async def verify_document(
-#     document_image: UploadFile = File(...),
-#     live_frame: UploadFile = File(None)
-# ):
-#     # 1. Temporarily save uploaded image to disk for OCR processing
-#     temp_path = f"temp_{document_image.filename}"
-#     with open(temp_path, "wb") as buffer:
-#         shutil.copyfileobj(document_image.file, buffer)
-
-#     try:
-#         # 2. Run Pair 1's OCR engine
-#         ocr_data = run_ocr(temp_path)
-        
-#         # 3. Extract the last two 44-char lines (TD3 MRZ standard)
-#         detected_lines = [
-#             w["text"].replace(" ", "") for w in ocr_data.get("words", [])
-#         ]
-#         mrz_candidates = [line for line in detected_lines if len(line) == 44]
-
-#         if len(mrz_candidates) >= 2:
-#             line1, line2 = mrz_candidates[-2], mrz_candidates[-1]
-#             mrz_result = validate_mrz(line1, line2)
-#         else:
-#             # Fallback if OCR does not detect full 44-character lines
-#             mrz_result = validate_mrz("", "")
-
-#         # 4. Combine independent MRZ and pixel-forensics checks.
-#         forensics_data = analyze_document(temp_path)
-#         is_mrz_valid = mrz_result.valid
-#         is_pixel_tampered = forensics_data["risk_level"] == "HIGH"
-#         is_valid = is_mrz_valid and not is_pixel_tampered
-#         risk_score = max(
-#             0.0 if is_mrz_valid else 95.0,
-#             float(forensics_data["suspicion_score"]),
-#         )
-#         status = "PASSED" if is_valid else "FLAGGED"
-
-#         # Keep MRZ failures alongside the forensic facts for an evidence chain.
-#         forensics_data["mrz_errors"] = mrz_result.errors
-#         evidence = generate_evidence_chain(is_mrz_valid, forensics_data)
-
-#         # 5. Generate SHA-256 Audit Hash for Blockchain Ledger
-#         payload_string = (
-#             f"{mrz_result.passport_number}:{risk_score}:{status}:"
-#             f"{forensics_data['risk_level']}"
-#         )
-#         audit_hash = hashlib.sha256(payload_string.encode()).hexdigest()
-
-#         # 6. Map results into schemas.py response contract
-#         return VerificationResponse(
-#             session_id="sess_live_eval_01",
-#             risk_score=risk_score,
-#             status=status,
-#             extracted_data=ExtractedDocumentData(
-#                 full_name=f"{mrz_result.given_names} {mrz_result.surname}".strip(),
-#                 document_type=mrz_result.document_type or "Passport",
-#                 mrz_validation=MRZValidationResult(
-#                     document_number=mrz_result.passport_number,
-#                     is_valid_checksum=is_valid,
-#                     calculated_checksum=str(mrz_result.field_checks[0].computed) if mrz_result.field_checks else "0"
-#                 )
-#             ),
-#             forensics=AnomalyDetectionResult(
-#                 pixel_tamper_detected=is_pixel_tampered,
-#                 ela_anomaly_score=forensics_data["ela_score"],
-#                 gradcam_heatmap_base64="data:image/png;base64,..."
-#             ),
-#             biometrics=BiometricResult(
-#                 is_live_match=True,
-#                 confidence_score=0.98
-#             ),
-#             evidence_chain=evidence,
-#             audit_hash=audit_hash
-#         )
-#     finally:
-#         if os.path.exists(temp_path):
-#             os.remove(temp_path)
+        for path in (temp_doc_path, temp_live_path):
+            if path and os.path.exists(path):
+                os.remove(path)
