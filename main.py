@@ -1,19 +1,21 @@
 import base64
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+
 import cv2
 import numpy as np
-import re
-from fastapi import FastAPI, File, UploadFile
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from groq import Groq
+
 from mrz_validator import validate_mrz
 from ocr_engine import run_ocr
-from dotenv import load_dotenv
-from groq import Groq
 from schemas import (
     AnomalyDetectionResult,
     BiometricResult,
@@ -22,8 +24,8 @@ from schemas import (
     VerificationResponse,
 )
 from vision_forencis import analyze_document
-    
-load_dotenv()   
+
+load_dotenv()
 _groq_client = None
 app = FastAPI(title="NexusMind Gateway", version="1.0.0")
 
@@ -38,24 +40,32 @@ app.add_middleware(
 DB_PATH = "nexusmind.db"
 
 
+def _get_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    return conn
+
+
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS verifications (
-            session_id TEXT PRIMARY KEY,
-            created_at TEXT,
-            document_name TEXT,
-            document_type TEXT,
-            status TEXT,
-            risk_score REAL,
-            audit_hash TEXT,
-            evidence_chain TEXT
-        )
-        """
-    )
-    conn.commit()
-    conn.close()
+    try:
+        with _get_db_connection() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS verifications (
+                    session_id TEXT PRIMARY KEY,
+                    created_at TEXT,
+                    document_name TEXT,
+                    document_type TEXT,
+                    status TEXT,
+                    risk_score REAL,
+                    audit_hash TEXT,
+                    evidence_chain TEXT
+                )
+                """
+            )
+            conn.commit()
+    except sqlite3.Error as exc:
+        print(f"DB init warning: {exc}")
 
 
 init_db()
@@ -63,7 +73,7 @@ init_db()
 
 def generate_ela_heatmap_base64(image_path: str) -> str:
     """
-    Generates a targeted forensic heatmap highlighting ONLY high-variance 
+    Generates a targeted forensic heatmap highlighting ONLY high-variance
     pixel anomalies and tampered regions (e.g., photo seams, altered digits),
     leaving untouched areas dark/subdued.
     """
@@ -71,38 +81,35 @@ def generate_ela_heatmap_base64(image_path: str) -> str:
         orig = cv2.imread(image_path)
         if orig is None:
             return ""
-        
+
         # 1. Compute standard Error Level Analysis (ELA) diff
         encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 90]
         _, encimg = cv2.imencode(".jpg", orig, encode_param)
         recompressed = cv2.imdecode(encimg, 1)
         diff = cv2.absdiff(orig, recompressed)
-        
+
         # 2. Convert to grayscale to evaluate anomaly intensity
         diff_gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
-        
+
         # 3. Suppress uniform background compression noise (noise thresholding)
-        # Normal, unedited areas will have low diff values (0-15)
-        # Heavily edited / spliced boundaries will have much higher diff values
         _, thresh = cv2.threshold(diff_gray, 18, 255, cv2.THRESH_TOZERO)
-        
-        # 4. Enhance localized anomaly contrast using morphological opening/closing
+
+        # 4. Enhance localized anomaly contrast using dilation & scaling
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         enhanced_diff = cv2.dilate(thresh, kernel, iterations=2)
         enhanced_diff = cv2.convertScaleAbs(enhanced_diff, alpha=15)
-        
+
         # 5. Generate heatmap only where anomalies crossed the threshold
         heatmap = cv2.applyColorMap(enhanced_diff, cv2.COLORMAP_JET)
-        
-        # 6. Create mask: keep unmodified areas dark indigo, only highlight anomaly hotspots
+
+        # 6. Create mask: keep unmodified areas dark indigo, highlight anomaly hotspots
         mask = cv2.threshold(enhanced_diff, 30, 255, cv2.THRESH_BINARY)[1]
         mask_3ch = cv2.merge([mask, mask, mask])
-        
-        # Subdued base background (dark indigo/navy) + glowing hotspots where mask is high
+
         dark_base = (orig * 0.15).astype(np.uint8)
         anomaly_overlay = cv2.bitwise_and(heatmap, mask_3ch)
         final_heatmap = cv2.addWeighted(dark_base, 0.6, anomaly_overlay, 1.4, 0)
-        
+
         _, png_buf = cv2.imencode(".png", final_heatmap)
         b64 = base64.b64encode(png_buf.tobytes()).decode("utf-8")
         return f"data:image/png;base64,{b64}"
@@ -133,7 +140,6 @@ def compare_faces_basic(doc_path: str, live_path: str) -> tuple[bool, float, str
         if len(live_faces) == 0:
             return False, 0.25, "No face detected in live_frame."
 
-        # Take largest face in live_frame and compare against document (or doc face crop)
         lx, ly, lw, lh = max(live_faces, key=lambda f: f[2] * f[3])
         live_crop = cv2.resize(live_gray[ly : ly + lh, lx : lx + lw], (128, 128))
 
@@ -160,36 +166,40 @@ def compare_faces_basic(doc_path: str, live_path: str) -> tuple[bool, float, str
     except Exception as exc:
         return False, 0.0, f"Biometric check error: {exc}"
 
+
 def deskew_image(image_path: str) -> str:
-    img = cv2.imread(image_path)
-    if img is None:
-        return image_path
+    try:
+        img = cv2.imread(image_path)
+        if img is None:
+            return image_path
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = cv2.bitwise_not(gray)
-    coords = np.column_stack(np.where(gray > 0))
-    if coords.size == 0:
-        return image_path
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = cv2.bitwise_not(gray)
+        coords = np.column_stack(np.where(gray > 0))
+        if coords.size == 0:
+            return image_path
 
-    angle = cv2.minAreaRect(coords)[-1]
-    if angle < -45:
-        angle = -(90 + angle)
-    else:
-        angle = -angle
+        angle = cv2.minAreaRect(coords)[-1]
+        if angle < -45:
+            angle = -(90 + angle)
+        else:
+            angle = -angle
 
-    # Only rotate if noticeably tilted (between 1 and 35 degrees)
-    if 1.0 < abs(angle) < 35.0:
-        (h, w) = img.shape[:2]
-        center = (w // 2, h // 2)
-        matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-        rotated = cv2.warpAffine(
-            img,
-            matrix,
-            (w, h),
-            flags=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        cv2.imwrite(image_path, rotated)
+        # Only rotate if noticeably tilted (between 1 and 35 degrees)
+        if 1.0 < abs(angle) < 35.0:
+            (h, w) = img.shape[:2]
+            center = (w // 2, h // 2)
+            matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+            rotated = cv2.warpAffine(
+                img,
+                matrix,
+                (w, h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            cv2.imwrite(image_path, rotated)
+    except Exception:
+        pass
 
     return image_path
 
@@ -227,7 +237,6 @@ def extract_fallback_fields(ocr_data: dict) -> tuple[str | None, str | None]:
     for i, line in enumerate(raw_lines):
         upper = line.upper()
 
-        # Look for DOB / YOB date
         if not dob_value and ("DOB" in upper or "YOB" in upper or "BIRTH" in upper):
             match = date_pattern.search(line)
             if match:
@@ -242,7 +251,6 @@ def extract_fallback_fields(ocr_data: dict) -> tuple[str | None, str | None]:
             if match and ("/" in match.group(1) or "-" in match.group(1)):
                 dob_value = match.group(1)
 
-        # Heuristic for a clean person's name line (letters/spaces, not a header/keyword)
         if (
             not name_value
             and len(line) >= 3
@@ -252,6 +260,7 @@ def extract_fallback_fields(ocr_data: dict) -> tuple[str | None, str | None]:
             name_value = line.title()
 
     return name_value, dob_value
+
 
 def _get_groq_client():
     global _groq_client
@@ -320,17 +329,20 @@ def generate_evidence_chain(is_mrz_valid: bool, forensics_data: dict) -> str:
         content = (completion.choices[0].message.content or "").strip()
         return content if content else fallback
     except Exception:
-        return fallback 
+        return fallback
+
 
 @app.get("/api/v1/history")
 def get_history():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        "SELECT * FROM verifications ORDER BY created_at DESC LIMIT 50"
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        with _get_db_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM verifications ORDER BY created_at DESC LIMIT 50"
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail=f"Database read failed: {exc}")
 
 
 @app.post("/api/v1/verify", response_model=VerificationResponse)
@@ -343,39 +355,63 @@ async def verify_document(
     temp_doc_path = f"temp_doc_{session_id}_{safe_doc_name}"
     temp_live_path = None
 
-    with open(temp_doc_path, "wb") as buffer:
-        shutil.copyfileobj(document_image.file, buffer)
-
-    if live_frame is not None:
-        safe_live_name = os.path.basename(live_frame.filename or "frame.jpg")
-        temp_live_path = f"temp_live_{session_id}_{safe_live_name}"
-        with open(temp_live_path, "wb") as buffer:
-            shutil.copyfileobj(live_frame.file, buffer)
-
     try:
+        with open(temp_doc_path, "wb") as buffer:
+            shutil.copyfileobj(document_image.file, buffer)
+
+        if live_frame is not None:
+            safe_live_name = os.path.basename(live_frame.filename or "frame.jpg")
+            temp_live_path = f"temp_live_{session_id}_{safe_live_name}"
+            with open(temp_live_path, "wb") as buffer:
+                shutil.copyfileobj(live_frame.file, buffer)
+
         deskew_image(temp_doc_path)
-        ocr_data = run_ocr(temp_doc_path)
-        forensics_data = analyze_document(temp_doc_path, save_ela=False)
+
+        try:
+            ocr_data = run_ocr(temp_doc_path) or {}
+        except Exception as exc:
+            print(f"OCR warning for {session_id}: {exc}")
+            ocr_data = {"words": []}
+
+        try:
+            forensics_data = analyze_document(temp_doc_path, save_ela=False) or {}
+        except Exception as exc:
+            print(f"Forensics warning for {session_id}: {exc}")
+            forensics_data = {
+                "suspicion_score": 25.0,
+                "risk_level": "MEDIUM",
+                "ela_score": 0.0,
+                "reasons": [f"Forensic analysis fallback due to input error: {exc}"],
+            }
+
         heatmap_b64 = generate_ela_heatmap_base64(temp_doc_path)
 
         detected_lines = [
-            w["text"].strip().upper().replace(" ", "")
+            w.get("text", "").strip().upper().replace(" ", "")
             for w in ocr_data.get("words", [])
+            if w.get("text")
         ]
         mrz_candidates = [line for line in detected_lines if len(line) == 44]
 
         mrz_present = len(mrz_candidates) >= 2
         if mrz_present:
-            mrz_result = validate_mrz(mrz_candidates[-2], mrz_candidates[-1])
-            is_mrz_valid = mrz_result.valid
+            try:
+                mrz_result = validate_mrz(mrz_candidates[-2], mrz_candidates[-1])
+                is_mrz_valid = bool(mrz_result.valid)
+            except Exception as exc:
+                print(f"MRZ validation error for {session_id}: {exc}")
+                mrz_result = None
+                is_mrz_valid = False
         else:
             mrz_result = None
             is_mrz_valid = False
 
-        forensic_score = float(forensics_data.get("suspicion_score", 0.0))
+        forensic_score = float(forensics_data.get("suspicion_score", 0.0) or 0.0)
         is_pixel_tampered = forensics_data.get("risk_level") == "HIGH"
         reasons_list = forensics_data.get("reasons", [])
-        forensic_reasons = ", ".join(reasons_list) if reasons_list else "No major pixel anomalies"
+        forensic_reasons = (
+            ", ".join(reasons_list) if reasons_list else "No major pixel anomalies"
+        )
 
         if live_frame is not None and temp_live_path:
             is_live_match, bio_conf, bio_note = compare_faces_basic(
@@ -389,17 +425,24 @@ async def verify_document(
         if mrz_present and not is_mrz_valid:
             risk_score = max(95.0, forensic_score)
             status = "FLAGGED"
-            mrz_note = f"MRZ checksum mismatch ({', '.join(mrz_result.errors)})."
+            mrz_errors = getattr(mrz_result, "errors", []) if mrz_result else []
+            mrz_note = f"MRZ checksum mismatch ({', '.join(mrz_errors)})."
         elif not mrz_present:
             risk_score = forensic_score
             status = "FLAGGED" if is_pixel_tampered else "PASSED"
             mrz_note = "No 44-char MRZ lines detected; relied on visual/forensic checks."
         else:
-            base_score = forensic_score if not is_pixel_tampered else max(95.0, forensic_score)
+            base_score = (
+                forensic_score if not is_pixel_tampered else max(95.0, forensic_score)
+            )
             if live_frame is not None and not is_live_match:
                 base_score = max(base_score, 65.0)
             risk_score = base_score
-            status = "FLAGGED" if (is_pixel_tampered or risk_score >= 60.0) else "PASSED"
+            status = (
+                "FLAGGED"
+                if (is_pixel_tampered or risk_score >= 60.0)
+                else "PASSED"
+            )
             mrz_note = "All ICAO MRZ checksums passed."
 
         risk_score = max(0.0, min(100.0, round(risk_score, 2)))
@@ -431,34 +474,38 @@ async def verify_document(
         )
         calc_checksum = (
             str(mrz_result.field_checks[0].computed)
-            if (mrz_result and mrz_result.field_checks)
+            if (mrz_result and getattr(mrz_result, "field_checks", None))
             else ("N/A" if not mrz_present else "0")
         )
 
-        payload_string = f"{session_id}:{doc_number}:{risk_score}:{status}:{evidence_chain}"
+        payload_string = (
+            f"{session_id}:{doc_number}:{risk_score}:{status}:{evidence_chain}"
+        )
         audit_hash = hashlib.sha256(payload_string.encode()).hexdigest()
 
-        created_at = datetime.utcnow().strftime("%d %b %Y %H:%M UTC")
-        conn = sqlite3.connect(DB_PATH)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO verifications
-            (session_id, created_at, document_name, document_type, status, risk_score, audit_hash, evidence_chain)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                session_id,
-                created_at,
-                document_image.filename,
-                doc_type,
-                status,
-                risk_score,
-                audit_hash,
-                evidence_chain,
-            ),
-        )
-        conn.commit()
-        conn.close()
+        created_at = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
+        try:
+            with _get_db_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO verifications
+                    (session_id, created_at, document_name, document_type, status, risk_score, audit_hash, evidence_chain)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        created_at,
+                        safe_doc_name,
+                        doc_type,
+                        status,
+                        risk_score,
+                        audit_hash,
+                        evidence_chain,
+                    ),
+                )
+                conn.commit()
+        except sqlite3.Error as exc:
+            print(f"DB write warning for {session_id}: {exc}")
 
         fallback_name, fallback_dob = extract_fallback_fields(ocr_data)
         full_name = (
@@ -467,9 +514,7 @@ async def verify_document(
             else fallback_name
         )
         extracted_dob = (
-            (mrz_result.date_of_birth or None)
-            if mrz_result
-            else fallback_dob
+            (mrz_result.date_of_birth or None) if mrz_result else fallback_dob
         )
 
         return VerificationResponse(
@@ -490,7 +535,7 @@ async def verify_document(
             ),
             forensics=AnomalyDetectionResult(
                 pixel_tamper_detected=is_pixel_tampered,
-                ela_anomaly_score=float(forensics_data.get("ela_score", 0.0)),
+                ela_anomaly_score=float(forensics_data.get("ela_score", 0.0) or 0.0),
                 gradcam_heatmap_base64=heatmap_b64 or "Unavailable",
             ),
             biometrics=BiometricResult(
